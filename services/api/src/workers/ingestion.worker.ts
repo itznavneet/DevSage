@@ -104,6 +104,7 @@ interface CodeChunk {
   start_line: number;
   end_line: number;
   content: string;
+  content_hash: string;
 }
 
 async function collectSourceFiles(root: string): Promise<SourceFile[]> {
@@ -235,6 +236,7 @@ function splitIntoChunks(
         start_line: start + 1,
         end_line: end,
         content,
+        content_hash: createHash("sha256").update(content).digest("hex"),
       });
     }
 
@@ -263,11 +265,23 @@ async function deleteIndexVersion(repositoryId: string, indexVersion: string): P
 }
 
 // Send a batch of chunks to the AI service.
-async function sendBatch(chunks: CodeChunk[]): Promise<number> {
+interface BatchStats {
+  embeddingRequests: number;
+  reusedEmbeddings: number;
+  generatedEmbeddings: number;
+  embeddingIndexingMs: number;
+}
+
+async function sendBatch(
+  chunks: CodeChunk[],
+  previousIndexVersion: string | null,
+  stats: BatchStats,
+): Promise<number> {
+  const startedAt = Date.now();
   const response = await fetch(`${AI_SERVICE_URL}/index`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chunks }),
+    body: JSON.stringify({ chunks, previous_index_version: previousIndexVersion }),
     signal: AbortSignal.timeout(120_000),
   });
 
@@ -280,7 +294,15 @@ async function sendBatch(chunks: CodeChunk[]): Promise<number> {
 
   const result = (await response.json()) as {
     indexed_chunks?: number;
+    reused_embeddings?: number;
+    generated_embeddings?: number;
+    embedding_requests?: number;
   };
+
+  stats.embeddingRequests += result.embedding_requests ?? 0;
+  stats.reusedEmbeddings += result.reused_embeddings ?? 0;
+  stats.generatedEmbeddings += result.generated_embeddings ?? 0;
+  stats.embeddingIndexingMs += Date.now() - startedAt;
 
   if (result.indexed_chunks !== chunks.length) {
     throw new Error(
@@ -393,8 +415,25 @@ const worker = new Worker<IngestionJobData>(
       // only this version is safe and never touches the active index.
       await deleteIndexVersion(repositoryId, indexVersion);
 
-      const totalChunks = await stageAndActivate(
+      const ingestionStartedAt = Date.now();
+      const batchStats: BatchStats = {
+        embeddingRequests: 0,
+        reusedEmbeddings: 0,
+        generatedEmbeddings: 0,
+        embeddingIndexingMs: 0,
+      };
+
+      const totalChunks = await stageAndActivate<CodeChunk>(
         async (consumeBatch) => {
+          let pending: CodeChunk[] = [];
+
+          const flush = async () => {
+            if (pending.length === 0) return;
+            const batch = pending;
+            pending = [];
+            await consumeBatch(batch);
+          };
+
           for (const file of files) {
             const source = await readFile(file.absolutePath, "utf8");
             const chunks = splitIntoChunks(
@@ -404,12 +443,16 @@ const worker = new Worker<IngestionJobData>(
               source,
             );
 
-            for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
-              await consumeBatch(chunks.slice(i, i + BATCH_SIZE));
+            for (const chunk of chunks) {
+              pending.push(chunk);
+              if (pending.length >= BATCH_SIZE) {
+                await flush();
+              }
             }
           }
+          await flush();
         },
-        sendBatch,
+        (batch) => sendBatch(batch, previousActiveIndexVersion, batchStats),
         async () => {
           await prisma.repository.update({
             where: { id: repositoryId },
@@ -438,10 +481,24 @@ const worker = new Worker<IngestionJobData>(
 
       console.log(
         `Repository indexed: ${repository.name}, ` +
-        `${files.length} files, ${totalChunks} chunks`
+        `${files.length} files, ${totalChunks} chunks, ` +
+        `${batchStats.embeddingRequests} embedding requests, ` +
+        `${((totalChunks / Math.max((Date.now() - ingestionStartedAt) / 1000, 0.001))).toFixed(2)} chunks/s`
       );
 
-      return { fileCount: files.length, totalChunks };
+      return {
+        fileCount: files.length,
+        totalChunks,
+        embeddingRequests: batchStats.embeddingRequests,
+        reusedEmbeddings: batchStats.reusedEmbeddings,
+        generatedEmbeddings: batchStats.generatedEmbeddings,
+        embeddingReusePercentage: totalChunks
+          ? (batchStats.reusedEmbeddings / totalChunks) * 100
+          : 0,
+        durationMs: Date.now() - ingestionStartedAt,
+        embeddingIndexingMs: batchStats.embeddingIndexingMs,
+        chunksPerSecond: totalChunks / Math.max((Date.now() - ingestionStartedAt) / 1000, 0.001),
+      };
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Unknown ingestion error";

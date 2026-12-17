@@ -1,6 +1,7 @@
 
 import os
 import re
+import hashlib
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -50,6 +51,7 @@ def ensure_collection():
                 f"{current_size}, expected {VECTOR_SIZE}. "
                 "Refusing to delete existing data; migrate it explicitly."
             )
+        _ensure_payload_indexes()
         return
 
     qdrant.create_collection(
@@ -59,6 +61,18 @@ def ensure_collection():
             distance=models.Distance.COSINE,
         ),
     )
+    _ensure_payload_indexes()
+
+
+def _ensure_payload_indexes():
+    """Create the filter indexes without changing existing collection data."""
+    for field in ("repository_id", "index_version"):
+        qdrant.create_payload_index(
+            collection_name=COLLECTION,
+            field_name=field,
+            field_schema=models.PayloadSchemaType.KEYWORD,
+            wait=True,
+        )
 
 
 @asynccontextmanager
@@ -92,6 +106,7 @@ class CodeChunk(BaseModel):
 
 class IndexRequest(BaseModel):
     chunks: list[CodeChunk] = Field(min_length=1, max_length=128)
+    previous_index_version: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
     def validate_single_version(self):
@@ -318,20 +333,59 @@ def index_chunks(request: IndexRequest):
     try:
         chunks = request.chunks
 
-        embedding_response = openai_client.embeddings.create(
-            model=EMBEDDING_MODEL,
-            input=[chunk.content for chunk in chunks],
-            dimensions=VECTOR_SIZE,
-            encoding_format="float",
-        )
+        # Build a bounded, repository/version-scoped cache from the previous
+        # active index. Older payloads without a hash are deliberately ignored.
+        cached_vectors = {}
+        if request.previous_index_version:
+            offset = None
+            while True:
+                points, offset = qdrant.scroll(
+                    collection_name=COLLECTION,
+                    scroll_filter=models.Filter(must=[
+                        models.FieldCondition(key="repository_id", match=models.MatchValue(value=chunks[0].repository_id)),
+                        models.FieldCondition(key="index_version", match=models.MatchValue(value=request.previous_index_version)),
+                    ]),
+                    limit=256,
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=True,
+                )
+                for point in points:
+                    payload = point.payload or {}
+                    if payload.get("content_hash") and payload.get("embedding_model") == EMBEDDING_MODEL and point.vector:
+                        cached_vectors[payload["content_hash"]] = point.vector
+                if offset is None:
+                    break
 
-        # Match each returned vector to its original input.
-        embeddings = sorted(embedding_response.data, key=lambda item: item.index)
+        vectors = {}
+        missing = []
+        reused = 0
+        for chunk in chunks:
+            content_hash = hashlib.sha256(chunk.content.encode("utf-8")).hexdigest()
+            vector = cached_vectors.get(content_hash)
+            if vector is not None:
+                vectors[chunk.id] = vector
+                reused += 1
+            else:
+                missing.append((chunk, content_hash))
+
+        embedding_requests = 0
+        if missing:
+            embedding_requests = 1
+            embedding_response = openai_client.embeddings.create(
+                model=EMBEDDING_MODEL,
+                input=[chunk.content for chunk, _ in missing],
+                dimensions=VECTOR_SIZE,
+                encoding_format="float",
+            )
+            embeddings = sorted(embedding_response.data, key=lambda item: item.index)
+            for (chunk, _), embedding in zip(missing, embeddings):
+                vectors[chunk.id] = embedding.embedding
 
         points = [
             models.PointStruct(
                 id=chunk.id,
-                vector=embedding.embedding,
+                vector=vectors[chunk.id],
                 payload={
                     "repository_id": chunk.repository_id,
                     "index_version": chunk.index_version,
@@ -339,9 +393,11 @@ def index_chunks(request: IndexRequest):
                     "start_line": chunk.start_line,
                     "end_line": chunk.end_line,
                     "content": chunk.content,
+                    "content_hash": hashlib.sha256(chunk.content.encode("utf-8")).hexdigest(),
+                    "embedding_model": EMBEDDING_MODEL,
                 },
             )
-            for chunk, embedding in zip(chunks, embeddings)
+            for chunk in chunks
         ]
 
         qdrant.upsert(
@@ -350,7 +406,12 @@ def index_chunks(request: IndexRequest):
             wait=True,
         )
 
-        return {"indexed_chunks": len(points)}
+        return {
+            "indexed_chunks": len(points),
+            "reused_embeddings": reused,
+            "generated_embeddings": len(missing),
+            "embedding_requests": embedding_requests,
+        }
 
     except Exception as exc:
         raise HTTPException(

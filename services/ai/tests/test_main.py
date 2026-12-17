@@ -18,6 +18,47 @@ class AiServiceTests(unittest.TestCase):
         main.qdrant = self.qdrant
         main.openai_client = self.openai
 
+    def test_existing_collection_gets_idempotent_payload_indexes(self):
+        self.qdrant.collection_exists.return_value = True
+        self.qdrant.get_collection.return_value.config.params.vectors.size = main.VECTOR_SIZE
+
+        main.ensure_collection()
+
+        fields = [call.kwargs["field_name"] for call in self.qdrant.create_payload_index.call_args_list]
+        self.assertEqual(fields, ["repository_id", "index_version"])
+
+    def test_index_reuses_matching_previous_vector_and_generates_cache_miss(self):
+        previous = SimpleNamespace(
+            payload={
+                "content_hash": __import__("hashlib").sha256(b"unchanged").hexdigest(),
+                "embedding_model": main.EMBEDDING_MODEL,
+            },
+            vector=[0.3, 0.4],
+        )
+        self.qdrant.scroll.return_value = ([previous], None)
+        self.openai.embeddings.create.return_value.data = [
+            SimpleNamespace(index=0, embedding=[0.5, 0.6])
+        ]
+
+        result = main.index_chunks(main.IndexRequest(
+            previous_index_version="version-1",
+            chunks=[
+                main.CodeChunk(
+                    id="point-unchanged", repository_id="repo-1", index_version="version-2",
+                    file_path="src/a.ts", start_line=1, end_line=1, content="unchanged",
+                ),
+                main.CodeChunk(
+                    id="point-new", repository_id="repo-1", index_version="version-2",
+                    file_path="src/b.ts", start_line=1, end_line=1, content="modified",
+                ),
+            ],
+        ))
+
+        self.assertEqual(result["reused_embeddings"], 1)
+        self.assertEqual(result["generated_embeddings"], 1)
+        self.assertEqual(result["embedding_requests"], 1)
+        self.assertEqual(self.qdrant.upsert.call_args.kwargs["points"][0].vector, [0.3, 0.4])
+
     def test_index_writes_repository_and_version_payload(self):
         self.openai.embeddings.create.return_value.data = [
             SimpleNamespace(index=0, embedding=[0.1, 0.2])

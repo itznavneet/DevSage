@@ -16,7 +16,7 @@ import {
 import { askRepository } from "../src/controllers/ai.controller";
 import { requireAuth } from "../src/middleware/require-auth";
 import { ingestionQueue } from "../src/queues/ingestion.queue";
-import { stageAndActivate } from "../src/workers/versioned-ingestion";
+import { stageAndActivate, stageBatches } from "../src/workers/versioned-ingestion";
 
 function response() {
   const result: {
@@ -432,4 +432,33 @@ test("staging activates only after every batch succeeds", async () => {
     /indexed 0 of 1/,
   );
   assert.equal(activated, false);
+});
+
+test("staging keeps batch concurrency bounded and settles before completion", async () => {
+  let active = 0;
+  let peak = 0;
+  const sent: number[][] = [];
+
+  const total = await stageBatches<number>(
+    async (consume) => {
+      await consume([1]);
+      await consume([2]);
+      await consume([3]);
+      await consume([4]);
+    },
+    async (batch) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active -= 1;
+      sent.push(batch);
+      return batch.length;
+    },
+    2,
+  );
+
+  assert.equal(total, 4);
+  assert.equal(peak, 2);
+  assert.equal(active, 0);
+  assert.equal(sent.length, 4);
 });
